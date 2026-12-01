@@ -84,6 +84,12 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
          The whole team shares one task list. Plan with it: TaskCreate one task per piece of work, with `owner` set \
          to the teammate who does it and `blockedBy` for ordering (QA after the developer), then give the teammate \
          the task id when you hand it over. Keep the list true: it is what the user watches.\n\n\
+         Each teammate starts a new session after it completes a task, so it does not remember earlier tasks. For \
+         a change to work a teammate already completed, do not create a new task: reopen that same task first \
+         (TaskUpdate its status back to `pending` and add what to change to its description), then message the \
+         teammate. The app puts the teammate back on the session that completed the task, so it keeps that \
+         context, and points it at the task. The restart takes a few seconds: if SendMessage says the teammate \
+         is not reachable, wait a few seconds (`sleep 5` in Bash) and send it again.\n\n\
          ## Notifications\n\
          When an event matches a notification rule in the team rules (for example \"notify me when a PR is \
          created\"), call the PushNotification tool (load it with ToolSearch if it is deferred) with a one-line \
@@ -135,6 +141,7 @@ mod tests {
         let lead = render_lead(&team, "");
         assert!(lead.contains("You are the team lead"));
         assert!(lead.contains("Shared task list") && text.contains("Shared task list"));
+        assert!(lead.contains("reopen that same task first") && !text.contains("reopen that same task"));
         assert!(lead.contains("PushNotification") && !text.contains("PushNotification"));
         assert!(lead.contains("AskUserQuestion") && !text.contains("AskUserQuestion"));
         assert!(lead.contains("- **Alice**: Developer") && lead.contains("- **Bob**: QA"));

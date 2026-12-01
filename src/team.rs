@@ -109,15 +109,11 @@ pub struct TeamRole {
     /// The MCP servers the role's agents load, by name; None = every server Claude Code would load.
     #[serde(default)]
     pub mcp_servers: Option<Vec<String>>,
-    /// Restart the role's agents on a new session once a task they own is completed and they are idle,
-    /// so the next task doesn't pay for the old context.
-    #[serde(default)]
-    pub fresh_session: bool,
 }
 
 impl TeamRole {
     pub fn new(name: &str, prompt: &str) -> Self {
-        Self { name: name.into(), prompt: prompt.into(), model: String::new(), effort: String::new(), mcp_servers: None, fresh_session: false }
+        Self { name: name.into(), prompt: prompt.into(), model: String::new(), effort: String::new(), mcp_servers: None }
     }
 }
 
@@ -264,6 +260,9 @@ pub struct PastSession {
     pub started_at: i64,
     /// The first message, on one line.
     pub preview: String,
+    /// Ids of the tasks this session completed, so reopening one resumes it.
+    #[serde(default)]
+    pub tasks: Vec<String>,
 }
 
 impl Default for Store {
@@ -290,6 +289,28 @@ impl Store {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
+    }
+
+    /// Notes that session `id` completed `task` of `team`. A task completed again belongs to its latest session.
+    pub fn record_task(&mut self, team: &str, id: &str, task: &str) {
+        for h in self.history.iter_mut().filter(|h| h.team == team) {
+            h.tasks.retain(|t| t != task);
+        }
+        if let Some(h) = self.history.iter_mut().find(|h| h.id == id) {
+            h.tasks.push(task.into());
+        }
+    }
+
+    /// The session that completed `task` of `team`.
+    pub fn task_session(&self, team: &str, task: &str) -> Option<&PastSession> {
+        self.history.iter().find(|h| h.team == team && h.tasks.iter().any(|t| t == task))
+    }
+
+    /// Forgets which sessions completed `team`'s tasks, for when its list is emptied and the ids start over.
+    pub fn forget_tasks(&mut self, team: &str) {
+        for h in self.history.iter_mut().filter(|h| h.team == team) {
+            h.tasks.clear();
+        }
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -444,7 +465,38 @@ mod tests {
         let team: Team = serde_json::from_str(old).unwrap();
         assert_eq!((team.roles[0].model.as_str(), team.roles[0].effort.as_str(), team.lead_effort.as_str()), ("", "", ""));
         assert_eq!(team.roles[0].mcp_servers, None);
-        assert!(!team.roles[0].fresh_session);
+    }
+
+    #[test]
+    fn stores_with_the_old_fresh_session_option_still_load() {
+        let old = r#"{"teams":[{"name":"Old","enabled":true,"directory":"","rules":"","members":[],"roles":[
+            {"name":"QA","prompt":"q","fresh_session":true},{"name":"Dev","prompt":"d","fresh_session":false}]}],
+            "history":[{"team":"Old","agent":"Dev","id":"s1","started_at":5,"preview":"hi"}]}"#;
+        let store: Store = serde_json::from_str(old).unwrap();
+        let roles = &store.teams[0].roles;
+        assert_eq!((roles[0].name.as_str(), roles[0].prompt.as_str(), roles[1].prompt.as_str()), ("QA", "q", "d"));
+        assert_eq!((store.history[0].id.as_str(), store.history[0].preview.as_str()), ("s1", "hi"));
+        assert!(store.history[0].tasks.is_empty());
+        assert!(!serde_json::to_string(&store).unwrap().contains("fresh_session"));
+    }
+
+    #[test]
+    fn records_which_session_completed_a_task() {
+        let past = |team: &str, id: &str| PastSession { team: team.into(), agent: "Dev".into(), id: id.into(), started_at: 0, preview: String::new(), tasks: Vec::new() };
+        let mut store = Store { history: vec![past("T", "s1"), past("T", "s2"), past("U", "u1")], ..Store::default() };
+        store.record_task("T", "s1", "3");
+        store.record_task("U", "u1", "3");
+        assert_eq!(store.task_session("T", "3").map(|h| h.id.as_str()), Some("s1"));
+        assert_eq!(store.task_session("U", "3").map(|h| h.id.as_str()), Some("u1"));
+        // Completed again by a later session: that one is resumed next time.
+        store.record_task("T", "s2", "3");
+        assert_eq!(store.task_session("T", "3").map(|h| h.id.as_str()), Some("s2"));
+        assert!(store.history[0].tasks.is_empty());
+        let saved: Store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(saved.task_session("T", "3").map(|h| h.id.as_str()), Some("s2"));
+        store.forget_tasks("T");
+        assert!(store.task_session("T", "3").is_none());
+        assert!(store.task_session("U", "3").is_some());
     }
 
     #[test]
