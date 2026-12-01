@@ -408,7 +408,7 @@ impl Factory {
             let list = lists.entry(team_name.clone()).or_insert_with(|| tasks::read(&team.task_list_id()));
             let done: std::collections::HashSet<String> = list
                 .iter()
-                .filter(|t| t.done() && t.owner.as_deref().is_some_and(|o| o == name || untag(o, &tag) == *name))
+                .filter(|t| t.done() && t.owner.as_deref().is_some_and(|o| owned_by(o, name, &tag)))
                 .map(|t| t.id.clone())
                 .collect();
             let seen = self.finished_seen.entry(key.clone()).or_insert_with(|| done.clone());
