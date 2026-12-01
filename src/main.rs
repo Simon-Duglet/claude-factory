@@ -336,9 +336,9 @@ impl Factory {
                 let was = self.task_done.insert((team.name.clone(), task.id.clone()), task.done());
                 match (was, task.done()) {
                     (Some(false), true) => {
-                        let owner = task.owner.as_deref().map(|o| untag(o, &tag)).unwrap_or_default();
-                        if team.members.iter().any(|m| m.name == owner)
-                            && let Some(id) = self.running.get(&(team.name.clone(), owner)).and_then(|a| a.session_id())
+                        let owner = task.owner.as_deref().unwrap_or_default();
+                        if let Some(m) = team.members.iter().find(|m| owned_by(owner, &m.name, &tag))
+                            && let Some(id) = self.running.get(&(team.name.clone(), m.name.clone())).and_then(|a| a.session_id())
                         {
                             completed.push((team.name.clone(), id, task.id.clone()));
                         }
@@ -1820,11 +1820,16 @@ fn start_seat(team: &Team, name: &str, tag: &str, resume: Option<&str>) -> Optio
 /// it, unless the task now belongs to someone else.
 fn resume_target(store: &Store, team: &Team, task: &tasks::Task, tag: &str) -> Option<(String, String)> {
     let past = store.task_session(&team.name, &task.id)?;
-    let owner = task.owner.as_deref().map(|o| untag(o, tag));
-    if owner.is_some_and(|o| o != past.agent) || team.members.iter().all(|m| m.name != past.agent) {
+    if task.owner.as_deref().is_some_and(|o| !owned_by(o, &past.agent, tag)) || team.members.iter().all(|m| m.name != past.agent) {
         return None;
     }
     Some((past.agent.clone(), past.id.clone()))
+}
+
+/// Whether a task owner's session name is member `name`'s, under the current launch `tag` or an earlier one: a task
+/// keeps the name its owner had when it was taken, across app and team restarts.
+fn owned_by(owner: &str, name: &str, tag: &str) -> bool {
+    owner == name || untag(owner, tag) == name || history::untag(owner) == name
 }
 
 /// The first message of a session resumed for its reopened task.
@@ -2130,6 +2135,8 @@ mod tests {
         assert_eq!(pick(task("1", Some("Dev-ab12"))), Some(("Dev".into(), "d1".into())));
         assert_eq!(pick(task("1", None)), Some(("Dev".into(), "d1".into())));
         assert_eq!(pick(task("2", Some("QA-ab12"))), Some(("QA".into(), "q1".into())));
+        // Taken under an earlier launch's tag, before the app or the team was restarted.
+        assert_eq!(pick(task("1", Some("Dev-71d1"))), Some(("Dev".into(), "d1".into())));
         // Handed to someone else, or never completed by a recorded session: nothing to resume.
         assert_eq!(pick(task("1", Some("QA-ab12"))), None);
         assert_eq!(pick(task("3", Some("Dev-ab12"))), None);
