@@ -277,11 +277,15 @@ impl Factory {
         if self.last_poll.elapsed() >= Duration::from_secs(1) {
             self.sessions = live::read_sessions();
             self.tasks = self.store.teams.get(self.selected).map(|t| tasks::read(&t.task_list_id())).unwrap_or_default();
-            // Agents set themselves as owner under their tagged session name.
-            let tag = self.store.teams.get(self.selected).and_then(|t| self.tags.get(&t.name));
-            for task in &mut self.tasks {
-                if let (Some(owner), Some(tag)) = (&mut task.owner, tag) {
-                    *owner = untag(owner, tag);
+            // Agents set themselves as owner under their tagged session name, of this launch or an earlier one.
+            if let Some(team) = self.store.teams.get(self.selected) {
+                let tag = self.tags.get(&team.name).map_or("", String::as_str);
+                for task in &mut self.tasks {
+                    if let Some(owner) = &mut task.owner
+                        && let Some(name) = seat_of(team, owner, tag)
+                    {
+                        *owner = name;
+                    }
                 }
             }
             self.record_sessions();
@@ -336,9 +340,9 @@ impl Factory {
                 let was = self.task_done.insert((team.name.clone(), task.id.clone()), task.done());
                 match (was, task.done()) {
                     (Some(false), true) => {
-                        let owner = task.owner.as_deref().unwrap_or_default();
-                        if let Some(m) = team.members.iter().find(|m| owned_by(owner, &m.name, &tag))
-                            && let Some(id) = self.running.get(&(team.name.clone(), m.name.clone())).and_then(|a| a.session_id())
+                        if let Some(name) = task.owner.as_deref().and_then(|o| seat_of(team, o, &tag))
+                            && name != team.lead_name()
+                            && let Some(id) = self.running.get(&(team.name.clone(), name)).and_then(|a| a.session_id())
                         {
                             completed.push((team.name.clone(), id, task.id.clone()));
                         }
@@ -1829,7 +1833,12 @@ fn resume_target(store: &Store, team: &Team, task: &tasks::Task, tag: &str) -> O
 /// Whether a task owner's session name is member `name`'s, under the current launch `tag` or an earlier one: a task
 /// keeps the name its owner had when it was taken, across app and team restarts.
 fn owned_by(owner: &str, name: &str, tag: &str) -> bool {
-    owner == name || untag(owner, tag) == name || history::untag(owner) == name
+    owner == name || (!tag.is_empty() && untag(owner, tag) == name) || history::untag(owner) == name
+}
+
+/// The lead or member of `team` a task owner names, under any launch tag.
+fn seat_of(team: &Team, owner: &str, tag: &str) -> Option<String> {
+    std::iter::once(team.lead_name()).chain(team.members.iter().map(|m| m.name.clone())).find(|n| owned_by(owner, n, tag))
 }
 
 /// The first message of a session resumed for its reopened task.
@@ -2110,9 +2119,28 @@ fn scroll_while_selecting(ui: &egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{font_definitions, question_answers, resume_target, slash_query};
+    use super::{font_definitions, owned_by, question_answers, resume_target, seat_of, slash_query};
     use crate::team::{Member, PastSession, Role, Store, Team};
     use bevy_egui::egui;
+
+    #[test]
+    fn task_owners_match_their_seat_under_any_launch_tag() {
+        let mut team = Team::new("T");
+        team.members.push(Member::new("Dev", Role::Developer));
+        team.members.push(Member::new("QA-Lead", Role::Qa));
+        for owner in ["Dev", "Dev-ab12", "Dev-71d1"] {
+            assert!(owned_by(owner, "Dev", "ab12"), "{owner}");
+            assert_eq!(seat_of(&team, owner, "ab12").as_deref(), Some("Dev"));
+            // With no running launch (no tag), a tagged owner still maps back.
+            assert_eq!(seat_of(&team, owner, "").as_deref(), Some("Dev"));
+        }
+        assert_eq!(seat_of(&team, "QA-Lead-71d1", "ab12").as_deref(), Some("QA-Lead"));
+        assert_eq!(seat_of(&team, "QA-Lead", "").as_deref(), Some("QA-Lead"));
+        assert_eq!(seat_of(&team, "T-lead-71d1", "ab12"), Some(team.lead_name()));
+        assert!(!owned_by("Dev-71d1", "QA-Lead", "ab12"));
+        assert!(!owned_by("Developer", "Dev", "ab12"));
+        assert_eq!(seat_of(&team, "Someone-71d1", "ab12"), None);
+    }
 
     #[test]
     fn reopening_a_task_resumes_the_session_that_completed_it() {
