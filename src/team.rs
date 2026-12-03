@@ -73,6 +73,9 @@ impl Member {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Team {
+    /// Stable across renames; keys the team's secrets in the OS keychain. Teams saved before it existed get one on load.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub enabled: bool,
     /// Sessions started in this directory (or below) get the team. Empty = every session.
@@ -94,6 +97,9 @@ pub struct Team {
     /// Named prompts the user keeps for this team; picking one fills in a teammate's instructions.
     #[serde(default)]
     pub roles: Vec<TeamRole>,
+    /// Names of the team's secrets; their values are only in the OS keychain (see `secrets`).
+    #[serde(default)]
+    pub secrets: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -179,6 +185,7 @@ pub const PERMISSION_MODES: [&str; 4] = ["auto", "acceptEdits", "dontAsk", "bypa
 impl Team {
     pub fn new(name: &str) -> Self {
         Self {
+            id: new_id(),
             name: name.into(),
             enabled: true,
             directory: String::new(),
@@ -189,6 +196,7 @@ impl Team {
             permission_mode: default_permission_mode(),
             routines: Vec::new(),
             roles: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -275,6 +283,14 @@ fn first_set<const N: usize>(values: [&str; N]) -> String {
     values.iter().map(|v| v.trim()).find(|v| !v.is_empty()).unwrap_or("").to_string()
 }
 
+/// A team id unique on this machine: time, pid and a counter.
+pub fn new_id() -> String {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{nanos:x}-{:x}-{n:x}", std::process::id())
+}
+
 fn yes() -> bool {
     true
 }
@@ -285,10 +301,27 @@ pub fn data_dir() -> PathBuf {
 
 impl Store {
     pub fn load() -> Self {
-        fs::read_to_string(data_dir().join("teams.json"))
+        Self::load_filling_ids().0
+    }
+
+    /// `load`, and whether any team got a new id, so the app saves it before an agent is started with it.
+    pub fn load_filling_ids() -> (Self, bool) {
+        let mut store: Self = fs::read_to_string(data_dir().join("teams.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let filled = store.fill_ids();
+        (store, filled)
+    }
+
+    /// Gives teams saved before ids existed one; the app's autosave then keeps it.
+    fn fill_ids(&mut self) -> bool {
+        let mut filled = false;
+        for t in self.teams.iter_mut().filter(|t| t.id.is_empty()) {
+            t.id = new_id();
+            filled = true;
+        }
+        filled
     }
 
     /// Notes that session `id` completed `task` of `team`. A task completed again belongs to its latest session.
@@ -328,6 +361,9 @@ impl Store {
     pub fn import(&mut self, path: &std::path::Path) -> Result<usize, String> {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut team: Team = serde_json::from_str(&text).map_err(|e| format!("not a team file: {e}"))?;
+        // A new team: its own id, and no secrets, since their values stay in the exporting team's keychain entries.
+        team.id = new_id();
+        team.secrets.clear();
         let taken = |n: &str| self.teams.iter().any(|t| t.name == n);
         if taken(&team.name) {
             let base = team.name.clone();
@@ -422,8 +458,11 @@ mod tests {
     fn team_saved_before_the_lead_model_existed_still_loads() {
         let old = r#"{"teams":[{"name":"Old","enabled":true,"directory":"","rules":"",
             "members":[{"name":"Dev","role":"Developer","model":"","instructions":""}]}]}"#;
-        let store: Store = serde_json::from_str(old).unwrap();
+        let mut store: Store = serde_json::from_str(old).unwrap();
         assert_eq!(store.teams[0].lead_model, "");
+        assert!(store.teams[0].secrets.is_empty());
+        assert!(store.fill_ids() && !store.teams[0].id.is_empty());
+        assert!(!store.fill_ids());
         assert_eq!(store.teams[0].members[0].name, "Dev");
     }
 
@@ -509,6 +548,7 @@ mod tests {
         let i = store.import(&path).unwrap();
         assert_eq!(store.teams[i].name, "Foo (3)");
         assert_eq!(store.teams[i].members[0].name, "Dev");
+        assert_ne!(store.teams[i].id, store.teams[0].id);
         fs::write(&path, "{\"name\": 1}").unwrap();
         assert!(store.import(&path).is_err());
         assert_eq!(store.teams.len(), 3);
