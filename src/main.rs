@@ -212,9 +212,14 @@ struct Factory {
     answers: HashMap<String, Vec<(Vec<bool>, String)>>,
     /// When each enabled routine fires next, by (team, routine name, schedule) so an edit reschedules it.
     routine_next: HashMap<(String, String, team::Schedule), i64>,
-    /// For agents whose role wants a fresh session per task: the completed tasks they owned when their session
-    /// started, by (team, agent). A completed task not in it ends the session.
+    /// For each member: the completed tasks it owned when its session started, by (team, agent). A completed task
+    /// not in it ends the session.
     finished_seen: HashMap<(String, String), std::collections::HashSet<String>>,
+    /// Whether each task of a running team was completed at the last poll, by (team, task id).
+    task_done: HashMap<(String, String), bool>,
+    /// Reopened tasks whose owner gets back the session that completed them once at rest: by (team, agent),
+    /// the (task id, session id).
+    resume_for: HashMap<(String, String), (String, String)>,
     secret_form: SecretForm,
 }
 
@@ -266,6 +271,8 @@ impl Factory {
             answers: HashMap::new(),
             routine_next: HashMap::new(),
             finished_seen: HashMap::new(),
+            task_done: HashMap::new(),
+            resume_for: HashMap::new(),
             secret_form: SecretForm::default(),
         }
     }
@@ -286,16 +293,22 @@ impl Factory {
         if self.last_poll.elapsed() >= Duration::from_secs(1) {
             self.sessions = live::read_sessions();
             self.tasks = self.store.teams.get(self.selected).map(|t| tasks::read(&t.task_list_id())).unwrap_or_default();
-            // Agents set themselves as owner under their tagged session name.
-            let tag = self.store.teams.get(self.selected).and_then(|t| self.tags.get(&t.name));
-            for task in &mut self.tasks {
-                if let (Some(owner), Some(tag)) = (&mut task.owner, tag) {
-                    *owner = untag(owner, tag);
+            // Agents set themselves as owner under their tagged session name, of this launch or an earlier one.
+            if let Some(team) = self.store.teams.get(self.selected) {
+                let tag = self.tags.get(&team.name).map_or("", String::as_str);
+                for task in &mut self.tasks {
+                    if let Some(owner) = &mut task.owner
+                        && let Some(name) = seat_of(team, owner, tag)
+                    {
+                        *owner = name;
+                    }
                 }
             }
             self.record_sessions();
             self.run_routines();
+            self.track_tasks();
             self.fresh_sessions();
+            self.resume_reopened();
             self.last_poll = Instant::now();
         }
     }
@@ -330,27 +343,97 @@ impl Factory {
         self.routine_next = live;
     }
 
-    /// Restarts, on a new session under the same name, each agent whose role asks for a fresh session per task
-    /// once a task it owns is completed and it has finished its turn. Its chat stays on screen.
+    /// Records the session that completes each task, and when a completed task is reopened, queues its owner's
+    /// return to that session.
+    fn track_tasks(&mut self) {
+        let mut completed = Vec::new();
+        for team in &self.store.teams {
+            if !self.running.keys().any(|(t, _)| *t == team.name) {
+                continue;
+            }
+            let tag = self.tags.get(&team.name).cloned().unwrap_or_default();
+            for task in tasks::read(&team.task_list_id()) {
+                let was = self.task_done.insert((team.name.clone(), task.id.clone()), task.done());
+                match (was, task.done()) {
+                    (Some(false), true) => {
+                        if let Some(name) = task.owner.as_deref().and_then(|o| seat_of(team, o, &tag))
+                            && name != team.lead_name()
+                            && let Some(id) = self.running.get(&(team.name.clone(), name)).and_then(|a| a.session_id())
+                        {
+                            completed.push((team.name.clone(), id, task.id.clone()));
+                        }
+                    }
+                    (Some(true), false) => {
+                        if let Some((agent, id)) = resume_target(&self.store, team, &task, &tag) {
+                            self.resume_for.insert((team.name.clone(), agent), (task.id.clone(), id));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (team, id, task) in completed {
+            self.store.record_task(&team, &id, &task);
+        }
+    }
+
+    /// Restarts each member whose reopened task is queued in `resume_for` on the session that completed it, once
+    /// the member is at rest, and points it at the task: the lead's message may come while it restarts and fail.
+    fn resume_reopened(&mut self) {
+        let keys: Vec<(String, String)> = self.resume_for.keys().cloned().collect();
+        for key in keys {
+            let (task, id) = self.resume_for[&key].clone();
+            // Completed again or deleted before the owner got to rest: nothing left to resume for.
+            if self.task_done.get(&(key.0.clone(), task.clone())) != Some(&false) {
+                self.resume_for.remove(&key);
+                continue;
+            }
+            let Some(agent) = self.running.get(&key) else { continue };
+            if !agent.at_rest() {
+                continue;
+            }
+            self.resume_for.remove(&key);
+            if agent.session_id().as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            let Some(team) = self.store.teams.iter().find(|t| t.name == key.0) else { continue };
+            let tag = self.tags.get(&key.0).cloned().unwrap_or_else(new_tag);
+            let Some(old) = self.running.remove(&key) else { continue };
+            let mut earlier = old.entries();
+            // Stop the old session first: two sessions must not share the name.
+            drop(old);
+            earlier.push(Entry::Tool(format!("Task #{task} reopened: back on the session that completed it")));
+            if let Some(mut agent) = start_seat(team, &key.1, &tag, Some(&id)) {
+                agent.preload(earlier);
+                agent.send(&reopened_prompt(&task), &[]);
+                // Its completed tasks are counted again from now, so finishing this one starts a fresh session.
+                self.finished_seen.remove(&key);
+                self.running.insert(key, agent);
+            }
+        }
+    }
+
+    /// Restarts each member on a new session under the same name once a task it owns is newly completed and it has
+    /// finished its turn, so the next task doesn't pay for the old context. Its chat stays on screen.
     fn fresh_sessions(&mut self) {
         let mut restart = Vec::new();
         let mut lists: HashMap<String, Vec<tasks::Task>> = HashMap::new();
         for ((team_name, name), agent) in &self.running {
             let Some(team) = self.store.teams.iter().find(|t| t.name == *team_name) else { continue };
-            let Some(member) = team.members.iter().find(|m| m.name == *name) else { continue };
-            let key = (team_name.clone(), name.clone());
-            if !team.role_of(member).is_some_and(|r| r.fresh_session) {
-                self.finished_seen.remove(&key);
+            if team.members.iter().all(|m| m.name != *name) {
                 continue;
             }
+            let key = (team_name.clone(), name.clone());
             let tag = self.tags.get(team_name).cloned().unwrap_or_default();
             let list = lists.entry(team_name.clone()).or_insert_with(|| tasks::read(&team.task_list_id()));
             let done: std::collections::HashSet<String> = list
                 .iter()
-                .filter(|t| t.done() && t.owner.as_deref().is_some_and(|o| o == name || untag(o, &tag) == *name))
+                .filter(|t| t.done() && t.owner.as_deref().is_some_and(|o| owned_by(o, name, &tag)))
                 .map(|t| t.id.clone())
                 .collect();
             let seen = self.finished_seen.entry(key.clone()).or_insert_with(|| done.clone());
+            // A reopened task counts as new when it is completed again.
+            seen.retain(|id| done.contains(id));
             if done.is_subset(seen) || !agent.at_rest() {
                 continue;
             }
@@ -364,7 +447,7 @@ impl Factory {
             let mut earlier = old.entries();
             // Stop the old session first: two sessions must not share the name.
             drop(old);
-            earlier.push(Entry::Tool("Task completed: new session for the next task (fresh session per task)".into()));
+            earlier.push(Entry::Tool("Task completed: new session for the next task".into()));
             if let Some(agent) = start_seat(team, &name, &tag, None) {
                 agent.preload(earlier);
                 self.running.insert((team_name, name), agent);
@@ -378,7 +461,7 @@ impl Factory {
             let Some(id) = agent.session_id() else { continue };
             let i = self.store.history.iter().position(|h| h.id == id).unwrap_or_else(|| {
                 let started_at = history::now();
-                self.store.history.push(PastSession { team: team.clone(), agent: name.clone(), id, started_at, preview: String::new() });
+                self.store.history.push(PastSession { team: team.clone(), agent: name.clone(), id, started_at, preview: String::new(), tasks: Vec::new() });
                 self.store.history.len() - 1
             });
             let past = &mut self.store.history[i];
@@ -833,6 +916,7 @@ fn ellipsize(text: &str, max: usize) -> String {
 
 fn task_panel(ui: &mut egui::Ui, f: &mut Factory) {
     let Some(team) = f.store.teams.get(f.selected) else { return };
+    let team_name = team.name.clone();
     // A right panel that lays out wider than itself is drawn under the details panel, cut on the left: wrap
     // everything, rows and long paths included.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -847,6 +931,11 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory) {
             if !f.tasks.is_empty() && ui.small_button("Clear").on_hover_text("Delete every task of this team's list").clicked() {
                 tasks::clear(&list_id);
                 f.tasks.clear();
+                // The ids start over: a new task #1 must not resume the session that did the old one.
+                let name = team_name.clone();
+                f.store.forget_tasks(&name);
+                f.task_done.retain(|(t, _), _| *t != name);
+                f.resume_for.retain(|(t, _), _| *t != name);
             }
         });
     });
@@ -1220,10 +1309,6 @@ fn roles_editor(ui: &mut egui::Ui, team: &mut Team) {
                 pick(ui, ("role_model", i), &mut r.model, &MODELS, "lead's");
                 ui.label("Effort");
                 pick(ui, ("role_effort", i), &mut r.effort, &EFFORTS, "lead's");
-                ui.checkbox(&mut r.fresh_session, "Fresh session per task").on_hover_text(
-                    "When a task an agent in this role owns is completed and the agent is idle, restart it on a new session \
-                     (same name, same prompt) so the next task doesn't pay for the old context.",
-                );
                 if ui.button("Delete").clicked() {
                     remove = Some(i);
                 }
@@ -1849,6 +1934,36 @@ fn start_seat(team: &Team, name: &str, tag: &str, resume: Option<&str>) -> Optio
     Agent::start(launch, || {}).inspect_err(|e| eprintln!("could not start {name}: {e}")).ok()
 }
 
+/// The member to restart and the session to resume when `task` of `team` is reopened: the session that completed
+/// it, unless the task now belongs to someone else.
+fn resume_target(store: &Store, team: &Team, task: &tasks::Task, tag: &str) -> Option<(String, String)> {
+    let past = store.task_session(&team.name, &task.id)?;
+    if task.owner.as_deref().is_some_and(|o| !owned_by(o, &past.agent, tag)) || team.members.iter().all(|m| m.name != past.agent) {
+        return None;
+    }
+    Some((past.agent.clone(), past.id.clone()))
+}
+
+/// Whether a task owner's session name is member `name`'s, under the current launch `tag` or an earlier one: a task
+/// keeps the name its owner had when it was taken, across app and team restarts.
+fn owned_by(owner: &str, name: &str, tag: &str) -> bool {
+    owner == name || (!tag.is_empty() && untag(owner, tag) == name) || history::untag(owner) == name
+}
+
+/// The lead or member of `team` a task owner names, under any launch tag.
+fn seat_of(team: &Team, owner: &str, tag: &str) -> Option<String> {
+    std::iter::once(team.lead_name()).chain(team.members.iter().map(|m| m.name.clone())).find(|n| owned_by(owner, n, tag))
+}
+
+/// The first message of a session resumed for its reopened task.
+fn reopened_prompt(task: &str) -> String {
+    format!(
+        "[Claude Factory] Task #{task}, which you completed in this session, was reopened for a follow-up, so you are \
+         back on this session. TaskGet #{task}: its description says what to change. The lead may also message you \
+         about it; do not wait for that message, work from the task and report back as usual."
+    )
+}
+
 /// Restarts one agent on a past session, showing that session's conversation first. The rest of the team keeps
 /// running; if it was stopped, only this agent starts.
 fn reopen(team: &Team, name: &str, id: &str, earlier: Vec<Entry>, running: &mut Running, tags: &mut HashMap<String, String>) {
@@ -2118,8 +2233,56 @@ fn scroll_while_selecting(ui: &egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{font_definitions, question_answers, slash_query};
+    use super::{font_definitions, owned_by, question_answers, resume_target, seat_of, slash_query};
+    use crate::team::{Member, PastSession, Role, Store, Team};
     use bevy_egui::egui;
+
+    #[test]
+    fn task_owners_match_their_seat_under_any_launch_tag() {
+        let mut team = Team::new("T");
+        team.members.push(Member::new("Dev", Role::Developer));
+        team.members.push(Member::new("QA-Lead", Role::Qa));
+        for owner in ["Dev", "Dev-ab12", "Dev-71d1"] {
+            assert!(owned_by(owner, "Dev", "ab12"), "{owner}");
+            assert_eq!(seat_of(&team, owner, "ab12").as_deref(), Some("Dev"));
+            // With no running launch (no tag), a tagged owner still maps back.
+            assert_eq!(seat_of(&team, owner, "").as_deref(), Some("Dev"));
+        }
+        assert_eq!(seat_of(&team, "QA-Lead-71d1", "ab12").as_deref(), Some("QA-Lead"));
+        assert_eq!(seat_of(&team, "QA-Lead", "").as_deref(), Some("QA-Lead"));
+        assert_eq!(seat_of(&team, "T-lead-71d1", "ab12"), Some(team.lead_name()));
+        assert!(!owned_by("Dev-71d1", "QA-Lead", "ab12"));
+        assert!(!owned_by("Developer", "Dev", "ab12"));
+        assert_eq!(seat_of(&team, "Someone-71d1", "ab12"), None);
+    }
+
+    #[test]
+    fn reopening_a_task_resumes_the_session_that_completed_it() {
+        let mut team = Team::new("T");
+        team.members.push(Member::new("Dev", Role::Developer));
+        team.members.push(Member::new("QA", Role::Qa));
+        let past = |agent: &str, id: &str| PastSession { team: "T".into(), agent: agent.into(), id: id.into(), started_at: 0, preview: String::new(), tasks: Vec::new() };
+        let mut store = Store { history: vec![past("Dev", "d1"), past("Dev", "d2"), past("QA", "q1")], ..Store::default() };
+        store.record_task("T", "d1", "1");
+        store.record_task("T", "q1", "2");
+        let task = |id: &str, owner: Option<&str>| crate::tasks::Task {
+            id: id.into(),
+            subject: String::new(),
+            description: String::new(),
+            status: "pending".into(),
+            owner: owner.map(Into::into),
+            blocked_by: Vec::new(),
+        };
+        let pick = |t| resume_target(&store, &team, &t, "ab12");
+        assert_eq!(pick(task("1", Some("Dev-ab12"))), Some(("Dev".into(), "d1".into())));
+        assert_eq!(pick(task("1", None)), Some(("Dev".into(), "d1".into())));
+        assert_eq!(pick(task("2", Some("QA-ab12"))), Some(("QA".into(), "q1".into())));
+        // Taken under an earlier launch's tag, before the app or the team was restarted.
+        assert_eq!(pick(task("1", Some("Dev-71d1"))), Some(("Dev".into(), "d1".into())));
+        // Handed to someone else, or never completed by a recorded session: nothing to resume.
+        assert_eq!(pick(task("1", Some("QA-ab12"))), None);
+        assert_eq!(pick(task("3", Some("Dev-ab12"))), None);
+    }
 
     /// Every non-ASCII character in the string literals of the files that build UI text, skipping comment lines.
     fn ui_symbols() -> Vec<char> {
