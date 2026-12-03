@@ -302,19 +302,27 @@ pub fn data_dir() -> PathBuf {
 
 impl Store {
     pub fn load() -> Self {
+        Self::load_filling_ids().0
+    }
+
+    /// `load`, and whether any team got a new id, so the app saves it before an agent is started with it.
+    pub fn load_filling_ids() -> (Self, bool) {
         let mut store: Self = fs::read_to_string(data_dir().join("teams.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        store.fill_ids();
-        store
+        let filled = store.fill_ids();
+        (store, filled)
     }
 
     /// Gives teams saved before ids existed one; the app's autosave then keeps it.
-    fn fill_ids(&mut self) {
+    fn fill_ids(&mut self) -> bool {
+        let mut filled = false;
         for t in self.teams.iter_mut().filter(|t| t.id.is_empty()) {
             t.id = new_id();
+            filled = true;
         }
+        filled
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -432,8 +440,8 @@ mod tests {
         let mut store: Store = serde_json::from_str(old).unwrap();
         assert_eq!(store.teams[0].lead_model, "");
         assert!(store.teams[0].secrets.is_empty());
-        store.fill_ids();
-        assert!(!store.teams[0].id.is_empty());
+        assert!(store.fill_ids() && !store.teams[0].id.is_empty());
+        assert!(!store.fill_ids());
         assert_eq!(store.teams[0].members[0].name, "Dev");
     }
 

@@ -239,8 +239,9 @@ struct HistoryView {
 
 impl Factory {
     fn new() -> Self {
-        let store = Store::load();
-        let saved = serde_json::to_string(&store).unwrap_or_default();
+        let (store, new_ids) = Store::load_filling_ids();
+        // New team ids must reach teams.json before an agent is started with one, so autosave right away.
+        let saved = if new_ids { String::new() } else { serde_json::to_string(&store).unwrap_or_default() };
         runner::reap_leftovers();
         let status = first_run_setup();
         Self {
@@ -1095,6 +1096,7 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Name");
                 ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(140.0));
+                wrap_before_combo(ui, "Role", m.role_label());
                 ui.label("Role");
                 egui::ComboBox::from_id_salt(("role", i)).selected_text(m.role_label().to_string()).show_ui(ui, |ui| {
                     for r in Role::ALL {
@@ -1120,8 +1122,10 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
                     m.instructions = m.prompt(&team_roles).to_string();
                     m.override_prompt = true;
                 }
+                wrap_before_combo(ui, "Model", if m.model.is_empty() { "role's / lead's" } else { &m.model });
                 ui.label("Model");
                 pick(ui, ("model", i), &mut m.model, &MODELS, "role's / lead's");
+                wrap_before_combo(ui, "Effort", if m.effort.is_empty() { "role's / lead's" } else { &m.effort });
                 ui.label("Effort");
                 pick(ui, ("effort", i), &mut m.effort, &EFFORTS, "role's / lead's");
                 // Members are laid out left to right in this order, so these move the node in the graph.
@@ -1171,6 +1175,20 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
 }
 
 /// A dropdown over `options`, where "" is shown as `unset`.
+/// In a `horizontal_wrapped` row, starts a new line unless `label` and a ComboBox showing `selected` fit on this one.
+/// A ComboBox only allocates its size after laying itself out, so the row cannot wrap it: it would run past the
+/// panel's edge and widen everything below it, which then wraps text to that wider, clipped width.
+fn wrap_before_combo(ui: &mut egui::Ui, label: &str, selected: &str) {
+    let text_width = |text: &str, style| egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style).size().x;
+    let s = ui.spacing();
+    let combo = (text_width(selected, egui::TextStyle::Button) + s.icon_spacing + s.icon_width + 2.0 * s.button_padding.x).max(s.combo_width);
+    let label = if label.is_empty() { 0.0 } else { text_width(label, egui::TextStyle::Body) + s.item_spacing.x };
+    let line_start = ui.cursor().min.x <= ui.max_rect().min.x + 0.5;
+    if !line_start && ui.available_width() < label + combo + s.item_spacing.x {
+        ui.end_row();
+    }
+}
+
 fn pick(ui: &mut egui::Ui, id: impl egui::AsIdSalt, value: &mut String, options: &[&str], unset: &str) {
     let shown = if value.is_empty() { unset } else { value.as_str() }.to_string();
     egui::ComboBox::from_id_salt(id).selected_text(shown).show_ui(ui, |ui| {
@@ -1294,6 +1312,7 @@ fn routines_editor(ui: &mut egui::Ui, team: &mut Team) {
                 match &mut r.schedule {
                     Schedule::Every { n, hours } => {
                         ui.add(egui::DragValue::new(n).range(1..=999));
+                        wrap_before_combo(ui, "", "minutes");
                         egui::ComboBox::from_id_salt(("unit", i)).selected_text(if *hours { "hours" } else { "minutes" }).show_ui(ui, |ui| {
                             ui.selectable_value(hours, false, "minutes");
                             ui.selectable_value(hours, true, "hours");
@@ -1329,10 +1348,11 @@ fn routines_editor(ui: &mut egui::Ui, team: &mut Team) {
 /// Returns a status line after a keychain operation.
 fn secrets_editor(ui: &mut egui::Ui, team: &mut Team, form: &mut SecretForm, store: &dyn secrets::SecretStore) -> Option<String> {
     ui.heading("Secrets");
-    ui.weak("Passwords and tokens the team's agents fetch when they need one. Values are kept in the OS keychain, never in teams.json, and are not shown again.");
+    ui.add(egui::Label::new(egui::RichText::new("Passwords and tokens the team's agents fetch when they need one. Values stay in the OS keychain and are never shown again.").weak()).wrap());
     let mut status = None;
     let mut done = |r: Result<(), String>, ok: String| status = Some(r.map_or_else(|e| format!("Secret not saved: {e}"), |()| ok));
     let mut delete = None;
+    let mut hint = "";
     for name in &team.secrets {
         ui.horizontal(|ui| {
             ui.monospace(name);
@@ -1377,12 +1397,19 @@ fn secrets_editor(ui: &mut egui::Ui, team: &mut Team, form: &mut SecretForm, sto
                 *form = SecretForm::default();
             }
             done(r, format!("Secret {name} saved to the OS keychain"));
-        } else if taken {
-            ui.weak("already exists: use Change value");
-        } else if !name.is_empty() && !secrets::valid_name(&name) {
-            ui.weak("letters, digits, _ - . only");
         }
+        hint = if taken {
+            "A secret with this name exists: use its Change value."
+        } else if !name.is_empty() && !secrets::valid_name(&name) {
+            "Names use letters, digits, _ - and . only."
+        } else {
+            ""
+        };
     });
+    // Below the row: at the end of it, the panel's edge clips it.
+    if !hint.is_empty() {
+        ui.add(egui::Label::new(egui::RichText::new(hint).weak()).wrap());
+    }
     status
 }
 
