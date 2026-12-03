@@ -28,6 +28,9 @@ serde_json = "1.0.154"
 x11rb = "0.14"
 # Already in the tree; process groups, signals and PR_SET_PDEATHSIG for agent cleanup.
 libc = "0.2"
+# Team secrets live in the OS keychain: Secret Service on Linux (libdbus, already on every desktop), Keychain on macOS,
+# Credential Manager on Windows.
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "apple-native", "windows-native"] }
 egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
 
 # egui with a patch for text selection that spans more than the visible part of the chat log: see vendor/egui/PATCH.md.

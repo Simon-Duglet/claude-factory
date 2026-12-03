@@ -7,6 +7,7 @@ mod mcp;
 mod prompt;
 mod runner;
 mod scene;
+mod secrets;
 mod setup;
 mod tasks;
 mod team;
@@ -81,6 +82,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("session-start") {
         session_start();
         return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("secret") {
+        std::process::exit(secrets::cli(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
     usage::start();
     App::new()
@@ -211,6 +215,16 @@ struct Factory {
     /// For agents whose role wants a fresh session per task: the completed tasks they owned when their session
     /// started, by (team, agent). A completed task not in it ends the session.
     finished_seen: HashMap<(String, String), std::collections::HashSet<String>>,
+    secret_form: SecretForm,
+}
+
+/// What the user is typing in the Secrets section. Values go to the keychain on Save and are cleared here.
+#[derive(Default)]
+struct SecretForm {
+    name: String,
+    value: String,
+    /// The secret whose value is being replaced, with the new value.
+    editing: Option<(String, String)>,
 }
 
 /// The chat panel's History mode: an agent's past conversations, and the one being read.
@@ -225,8 +239,9 @@ struct HistoryView {
 
 impl Factory {
     fn new() -> Self {
-        let store = Store::load();
-        let saved = serde_json::to_string(&store).unwrap_or_default();
+        let (store, new_ids) = Store::load_filling_ids();
+        // New team ids must reach teams.json before an agent is started with one, so autosave right away.
+        let saved = if new_ids { String::new() } else { serde_json::to_string(&store).unwrap_or_default() };
         runner::reap_leftovers();
         let status = first_run_setup();
         Self {
@@ -251,6 +266,7 @@ impl Factory {
             answers: HashMap::new(),
             routine_next: HashMap::new(),
             finished_seen: HashMap::new(),
+            secret_form: SecretForm::default(),
         }
     }
 
@@ -717,6 +733,10 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
                 ui.add_space(8.0);
                 routines_editor(ui, team);
                 ui.add_space(8.0);
+                if let Some(status) = secrets_editor(ui, team, &mut f.secret_form, &secrets::Keychain) {
+                    f.status = status;
+                }
+                ui.add_space(8.0);
                 live_sessions(ui, &sessions.iter().collect::<Vec<_>>());
                 ui.add_space(8.0);
                 prompt_preview(ui, team);
@@ -739,7 +759,10 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
     if delete {
         let name = f.store.teams[f.selected].name.clone();
         f.running.retain(|(t, _), _| *t != name);
-        f.store.teams.remove(f.selected);
+        let team = f.store.teams.remove(f.selected);
+        if let Err(e) = secrets::remove_all(&secrets::Keychain, &team) {
+            f.status = format!("Deleted {name}, but not all of its secrets: {e}");
+        }
         f.selected = f.selected.saturating_sub(1);
     }
 }
@@ -1001,6 +1024,7 @@ fn team_editor(ui: &mut egui::Ui, team: &mut Team, delete: &mut bool, export: &m
                     ui.selectable_value(&mut team.lead_model, model.to_string(), if model.is_empty() { "default" } else { model });
                 }
             });
+            wrap_before_combo(ui, "Effort", if team.lead_effort.is_empty() { "default" } else { &team.lead_effort });
             ui.label("Effort");
             pick(ui, "lead_effort", &mut team.lead_effort, &EFFORTS, "default");
             ui.label(egui::RichText::new("Also used by agents and roles left on \"lead's\"").weak());
@@ -1073,6 +1097,7 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Name");
                 ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(140.0));
+                wrap_before_combo(ui, "Role", m.role_label());
                 ui.label("Role");
                 egui::ComboBox::from_id_salt(("role", i)).selected_text(m.role_label().to_string()).show_ui(ui, |ui| {
                     for r in Role::ALL {
@@ -1098,8 +1123,10 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
                     m.instructions = m.prompt(&team_roles).to_string();
                     m.override_prompt = true;
                 }
+                wrap_before_combo(ui, "Model", if m.model.is_empty() { "role's / lead's" } else { &m.model });
                 ui.label("Model");
                 pick(ui, ("model", i), &mut m.model, &MODELS, "role's / lead's");
+                wrap_before_combo(ui, "Effort", if m.effort.is_empty() { "role's / lead's" } else { &m.effort });
                 ui.label("Effort");
                 pick(ui, ("effort", i), &mut m.effort, &EFFORTS, "role's / lead's");
                 // Members are laid out left to right in this order, so these move the node in the graph.
@@ -1149,6 +1176,22 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
 }
 
 /// A dropdown over `options`, where "" is shown as `unset`.
+/// In a `horizontal_wrapped` row, starts a new line unless `label` and a ComboBox showing `selected` fit on this one.
+/// A ComboBox only allocates its size after laying itself out, so the row cannot wrap it: it would run past the
+/// panel's edge and widen everything below it, which then wraps text to that wider, clipped width.
+fn wrap_before_combo(ui: &mut egui::Ui, label: &str, selected: &str) {
+    let text_width = |text: &str, style| egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style).size().x;
+    let s = ui.spacing();
+    let combo = (text_width(selected, egui::TextStyle::Button) + s.icon_spacing + s.icon_width + 2.0 * s.button_padding.x).max(s.combo_width);
+    let label = if label.is_empty() { 0.0 } else { text_width(label, egui::TextStyle::Body) + s.item_spacing.x };
+    // Not `available_width()`: in a wrapping row that is the whole row's width, wherever the cursor is.
+    let left = ui.max_rect().right() - ui.cursor().min.x;
+    let line_start = ui.cursor().min.x <= ui.max_rect().min.x + 0.5;
+    if !line_start && left < label + combo {
+        ui.end_row();
+    }
+}
+
 fn pick(ui: &mut egui::Ui, id: impl egui::AsIdSalt, value: &mut String, options: &[&str], unset: &str) {
     let shown = if value.is_empty() { unset } else { value.as_str() }.to_string();
     egui::ComboBox::from_id_salt(id).selected_text(shown).show_ui(ui, |ui| {
@@ -1272,6 +1315,7 @@ fn routines_editor(ui: &mut egui::Ui, team: &mut Team) {
                 match &mut r.schedule {
                     Schedule::Every { n, hours } => {
                         ui.add(egui::DragValue::new(n).range(1..=999));
+                        wrap_before_combo(ui, "", "minutes");
                         egui::ComboBox::from_id_salt(("unit", i)).selected_text(if *hours { "hours" } else { "minutes" }).show_ui(ui, |ui| {
                             ui.selectable_value(hours, false, "minutes");
                             ui.selectable_value(hours, true, "hours");
@@ -1301,6 +1345,75 @@ fn routines_editor(ui: &mut egui::Ui, team: &mut Team) {
     if ui.button("+ Routine").clicked() {
         team.routines.push(Routine::new(&format!("Routine {}", team.routines.len() + 1)));
     }
+}
+
+/// Names of the team's secrets, with masked fields to add or replace a value; stored values are never shown.
+/// Returns a status line after a keychain operation.
+fn secrets_editor(ui: &mut egui::Ui, team: &mut Team, form: &mut SecretForm, store: &dyn secrets::SecretStore) -> Option<String> {
+    ui.heading("Secrets");
+    ui.add(egui::Label::new(egui::RichText::new("Passwords and tokens the team's agents fetch when they need one. Values stay in the OS keychain and are never shown again.").weak()).wrap());
+    let mut status = None;
+    let mut done = |r: Result<(), String>, ok: String| status = Some(r.map_or_else(|e| format!("Secret not saved: {e}"), |()| ok));
+    let mut delete = None;
+    let mut hint = "";
+    for name in &team.secrets {
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(name);
+            ui.weak("••••••••");
+            match &mut form.editing {
+                Some((editing, value)) if editing == name => {
+                    let field = ui.add(egui::TextEdit::singleline(value).password(true).hint_text("New value").desired_width(200.0));
+                    let save = ui.add_enabled(!value.is_empty(), egui::Button::new("Save")).clicked()
+                        || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !value.is_empty());
+                    if save {
+                        done(store.set(&team.id, name, value), format!("Secret {name} updated"));
+                        form.editing = None;
+                    } else if ui.button("Cancel").clicked() {
+                        form.editing = None;
+                    }
+                }
+                _ => {
+                    if ui.button("Change value").clicked() {
+                        form.editing = Some((name.clone(), String::new()));
+                    }
+                    if ui.button("Delete").clicked() {
+                        delete = Some(name.clone());
+                    }
+                }
+            }
+        });
+    }
+    if let Some(name) = delete {
+        let r = secrets::remove(store, team, &name);
+        done(r, format!("Secret {name} deleted"));
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Name, e.g. GITHUB_TOKEN").desired_width(180.0));
+        let field = ui.add(egui::TextEdit::singleline(&mut form.value).password(true).hint_text("Value").desired_width(200.0));
+        let name = form.name.trim().to_string();
+        let taken = team.secrets.contains(&name);
+        let ready = secrets::valid_name(&name) && !taken && !form.value.is_empty();
+        let add = ui.add_enabled(ready, egui::Button::new("+ Secret")).clicked() || (ready && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+        if add {
+            let r = secrets::put(store, team, &name, &form.value);
+            if r.is_ok() {
+                *form = SecretForm::default();
+            }
+            done(r, format!("Secret {name} saved to the OS keychain"));
+        }
+        hint = if taken {
+            "A secret with this name exists: use its Change value."
+        } else if !name.is_empty() && !secrets::valid_name(&name) {
+            "Names use letters, digits, _ - and . only."
+        } else {
+            ""
+        };
+    });
+    // Below the row: at the end of it, the panel's edge clips it.
+    if !hint.is_empty() {
+        ui.add(egui::Label::new(egui::RichText::new(hint).weak()).wrap());
+    }
+    status
 }
 
 fn live_sessions(ui: &mut egui::Ui, sessions: &[&live::Session]) {
@@ -1730,6 +1843,7 @@ fn start_seat(team: &Team, name: &str, tag: &str, resume: Option<&str>) -> Optio
         task_list_id: &team.task_list_id(),
         resume,
         mcp_args,
+        team_id: &team.id,
     };
     // Bevy redraws every frame, so the reader threads need no wake-up call.
     Agent::start(launch, || {}).inspect_err(|e| eprintln!("could not start {name}: {e}")).ok()

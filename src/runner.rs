@@ -167,6 +167,8 @@ pub struct Launch<'a> {
     pub resume: Option<&'a str>,
     /// Flags that limit the MCP servers (`mcp::launch_args`); empty = all of them.
     pub mcp_args: Vec<String>,
+    /// The team's id, for `claude-factory secret get` (`secrets::TEAM_ENV`).
+    pub team_id: &'a str,
 }
 
 /// One teammate: a long-lived `claude -p` session the app talks to over stream-json.
@@ -190,6 +192,7 @@ impl Agent {
             .args(["--settings", r#"{"crossSessionInbound":"accept"}"#])
             .args(["--append-system-prompt", &launch.system_prompt])
             .env(AGENT_ENV, "1")
+            .env(crate::secrets::TEAM_ENV, launch.team_id)
             .env("NESTED_DISPLAY", &display)
             .env("CLAUDE_CODE_TASK_LIST_ID", launch.task_list_id)
             // Task tools are only on by default for some models.
