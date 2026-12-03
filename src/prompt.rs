@@ -1,12 +1,30 @@
 use crate::team::{Member, Team};
 use std::fmt::Write;
 
+/// Tells an agent which secrets the team has and how to fetch them; empty when it has none.
+fn secrets_section(team: &Team) -> String {
+    if team.secrets.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = team.secrets.iter().map(|s| format!("`{s}`")).collect();
+    format!(
+        "## Secrets\n\
+         The user stored these secrets for this team in the OS keychain: {}. When a password, token or other \
+         credential is needed, fetch it with `{cmd} secret get <name>`, which prints only the value, and pass it \
+         straight to where it is needed, e.g. `--password \"$({cmd} secret get NAME)\"`. Never write a secret's value \
+         into the chat, messages to teammates, files, commits or logs, and do not print it on its own.\n\n",
+        names.join(", "),
+        cmd = crate::secrets::command(),
+    )
+}
+
 /// The text Claude receives at session start for this team.
 pub fn render(team: &Team) -> String {
     let mut out = format!("# Agent team: {}\n\n", team.name);
     if !team.rules.trim().is_empty() {
         let _ = write!(out, "## Team rules\n{}\n\n", team.rules.trim());
     }
+    out += &secrets_section(team);
     if team.members.is_empty() {
         return out;
     }
@@ -39,6 +57,7 @@ pub fn render_member(team: &Team, me: &Member, tag: &str) -> String {
     if !team.rules.trim().is_empty() {
         let _ = write!(out, "## Team rules\n{}\n\n", team.rules.trim());
     }
+    out += &secrets_section(team);
     let _ = write!(out, "## You\nYou are **{}**, the {} of this team.", tagged(me.name.trim(), tag), me.role_label());
     if !me.prompt(&team.roles).trim().is_empty() {
         let _ = write!(out, " {}", me.prompt(&team.roles).trim());
@@ -75,6 +94,7 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
     if !team.rules.trim().is_empty() {
         let _ = write!(out, "## Team rules\n{}\n\n", team.rules.trim());
     }
+    out += &secrets_section(team);
     out.push_str(
         "## You\n\
          You are the team lead. The user talks to you from the Claude Factory app. Break their requests into work \
@@ -162,6 +182,18 @@ mod tests {
         assert!(text.contains("Never create PRs."));
         assert!(text.contains("- **Alice**: Developer. Implements"));
         assert!(text.contains("- **Bob**: QA (model: sonnet). Tests"));
+    }
+
+    #[test]
+    fn prompts_list_secret_names_and_how_to_fetch_them() {
+        let mut team = Team::new("T");
+        team.members.push(Member::new("Alice", Role::Developer));
+        assert!(!render_lead(&team, "").contains("## Secrets"));
+        team.secrets = vec!["GITHUB_TOKEN".into(), "DB_PASS".into()];
+        for text in [render(&team), render_lead(&team, "x"), render_member(&team, &team.members[0], "x")] {
+            assert!(text.contains("## Secrets") && text.contains("`GITHUB_TOKEN`, `DB_PASS`"));
+            assert!(text.contains(" secret get <name>`") && text.contains("Never write a secret's value"));
+        }
     }
 
     #[test]
