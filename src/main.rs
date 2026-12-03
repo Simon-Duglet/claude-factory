@@ -1024,6 +1024,7 @@ fn team_editor(ui: &mut egui::Ui, team: &mut Team, delete: &mut bool, export: &m
                     ui.selectable_value(&mut team.lead_model, model.to_string(), if model.is_empty() { "default" } else { model });
                 }
             });
+            wrap_before_combo(ui, "Effort", if team.lead_effort.is_empty() { "default" } else { &team.lead_effort });
             ui.label("Effort");
             pick(ui, "lead_effort", &mut team.lead_effort, &EFFORTS, "default");
             ui.label(egui::RichText::new("Also used by agents and roles left on \"lead's\"").weak());
@@ -1183,8 +1184,10 @@ fn wrap_before_combo(ui: &mut egui::Ui, label: &str, selected: &str) {
     let s = ui.spacing();
     let combo = (text_width(selected, egui::TextStyle::Button) + s.icon_spacing + s.icon_width + 2.0 * s.button_padding.x).max(s.combo_width);
     let label = if label.is_empty() { 0.0 } else { text_width(label, egui::TextStyle::Body) + s.item_spacing.x };
+    // Not `available_width()`: in a wrapping row that is the whole row's width, wherever the cursor is.
+    let left = ui.max_rect().right() - ui.cursor().min.x;
     let line_start = ui.cursor().min.x <= ui.max_rect().min.x + 0.5;
-    if !line_start && ui.available_width() < label + combo + s.item_spacing.x {
+    if !line_start && left < label + combo {
         ui.end_row();
     }
 }
@@ -1354,7 +1357,7 @@ fn secrets_editor(ui: &mut egui::Ui, team: &mut Team, form: &mut SecretForm, sto
     let mut delete = None;
     let mut hint = "";
     for name in &team.secrets {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.monospace(name);
             ui.weak("••••••••");
             match &mut form.editing {
@@ -1384,7 +1387,7 @@ fn secrets_editor(ui: &mut egui::Ui, team: &mut Team, form: &mut SecretForm, sto
         let r = secrets::remove(store, team, &name);
         done(r, format!("Secret {name} deleted"));
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Name, e.g. GITHUB_TOKEN").desired_width(180.0));
         let field = ui.add(egui::TextEdit::singleline(&mut form.value).password(true).hint_text("Value").desired_width(200.0));
         let name = form.name.trim().to_string();
