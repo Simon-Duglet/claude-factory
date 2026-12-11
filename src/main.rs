@@ -33,6 +33,7 @@ type Running = HashMap<(String, String), Agent>;
 enum View {
     Design,
     Roles,
+    Actions,
     Chat,
 }
 
@@ -221,6 +222,27 @@ struct Factory {
     /// the (task id, session id).
     resume_for: HashMap<(String, String), (String, String)>,
     secret_form: SecretForm,
+    /// The action being created or edited in the Actions tab's dialog.
+    action_edit: Option<ActionEdit>,
+    /// The action whose fields are being filled in before it is sent.
+    action_run: Option<ActionRun>,
+}
+
+/// The Actions tab's edit dialog: a copy of the action, saved back on Save.
+struct ActionEdit {
+    /// The team's id, so the dialog never writes into another team.
+    team: String,
+    /// Which action it replaces; None = a new one.
+    index: Option<usize>,
+    action: team::Action,
+    error: Option<String>,
+}
+
+/// The Actions tab's run dialog: one value per field, a checkbox's as "true"/"false".
+struct ActionRun {
+    team: String,
+    index: usize,
+    values: Vec<String>,
 }
 
 /// What the user is typing in the Secrets section. Values go to the keychain on Save and are cleared here.
@@ -274,6 +296,8 @@ impl Factory {
             task_done: HashMap::new(),
             resume_for: HashMap::new(),
             secret_form: SecretForm::default(),
+            action_edit: None,
+            action_run: None,
         }
     }
 
@@ -800,6 +824,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
     ui.horizontal(|ui| {
         ui.selectable_value(&mut f.view, View::Design, egui::RichText::new("Design").heading());
         ui.selectable_value(&mut f.view, View::Roles, egui::RichText::new("Roles").heading());
+        ui.selectable_value(&mut f.view, View::Actions, egui::RichText::new("Actions").heading());
         ui.selectable_value(&mut f.view, View::Chat, egui::RichText::new("Chat").heading());
     });
     ui.separator();
@@ -828,11 +853,15 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         View::Roles => {
             egui::ScrollArea::vertical().show(ui, |ui| roles_editor(ui, team));
         }
+        View::Actions => {
+            egui::ScrollArea::vertical().show(ui, |ui| actions_tab(ui, team, &mut f.action_edit, &mut f.action_run));
+        }
         View::Chat => {
             let chat = Chat { running: &mut f.running, tags: &mut f.tags, chat_with: &mut f.chat_with, draft: &mut f.draft, attachments: &mut f.attachments };
             chat_view(ui, team, chat, &mut f.history, &f.store.history, messages)
         }
     }
+    action_dialogs(ui.ctx(), f, messages);
     if export && let Some(path) = pick_file(true, &format!("{}.json", f.store.teams[f.selected].name)) {
         f.status = match Store::export(&f.store.teams[f.selected], &path) {
             Ok(()) => format!("Exported to {}", path.display()),
@@ -1429,6 +1458,227 @@ fn routines_editor(ui: &mut egui::Ui, team: &mut Team) {
     }
     if ui.button("+ Routine").clicked() {
         team.routines.push(Routine::new(&format!("Routine {}", team.routines.len() + 1)));
+    }
+}
+
+/// The team's actions, each with buttons to run, edit and delete it, and a button to create one.
+fn actions_tab(ui: &mut egui::Ui, team: &mut Team, edit: &mut Option<ActionEdit>, run: &mut Option<ActionRun>) {
+    ui.heading("Actions");
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new("Prompts you send to the team lead with ▶, after filling in their fields. Write {{key}} in a prompt where a field's value goes.").weak(),
+        )
+        .wrap(),
+    );
+    ui.add_space(4.0);
+    let confirm_id = ui.make_persistent_id(("delete_action", &team.id));
+    let mut confirm: Option<usize> = ui.data(|d| d.get_temp(confirm_id)).flatten();
+    let mut remove = None;
+    for (i, action) in team.actions.iter().enumerate() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("▶").on_hover_text("Run this action").clicked() {
+                    *run = Some(ActionRun { team: team.id.clone(), index: i, values: action.fields.iter().map(|f| f.kind.initial_value()).collect() });
+                }
+                ui.strong(&action.name);
+                if !action.fields.is_empty() {
+                    let keys: Vec<&str> = action.fields.iter().map(|f| f.key.as_str()).collect();
+                    ui.weak(format!("({})", keys.join(", ")));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if confirm == Some(i) {
+                        if ui.small_button("No").clicked() {
+                            confirm = None;
+                        }
+                        if ui.small_button("Yes").clicked() {
+                            remove = Some(i);
+                            confirm = None;
+                        }
+                        ui.label("Delete?");
+                    } else {
+                        if ui.small_button("🗑").on_hover_text("Delete this action").clicked() {
+                            confirm = Some(i);
+                        }
+                        if ui.small_button("✏").on_hover_text("Edit this action").clicked() {
+                            *edit = Some(ActionEdit { team: team.id.clone(), index: Some(i), action: action.clone(), error: None });
+                        }
+                    }
+                });
+            });
+            let first = action.prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            ui.add(egui::Label::new(egui::RichText::new(first).weak()).truncate());
+        });
+    }
+    if let Some(i) = remove {
+        team.actions.remove(i);
+    }
+    ui.data_mut(|d| d.insert_temp(confirm_id, confirm));
+    if team.actions.is_empty() {
+        ui.weak("No actions yet.");
+    }
+    ui.add_space(4.0);
+    if ui.button("+ New action").clicked() {
+        *edit = Some(ActionEdit { team: team.id.clone(), index: None, action: team::Action::default(), error: None });
+    }
+}
+
+/// The Actions tab's dialogs: creating or editing an action, and filling in one's fields to send it to the lead.
+fn action_dialogs(ctx: &egui::Context, f: &mut Factory, messages: &mut Vec<(String, String)>) {
+    use team::{ActionField, FieldKind};
+    let escape = || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    if let Some(form) = &mut f.action_edit {
+        let Some(team) = f.store.teams.iter_mut().find(|t| t.id == form.team) else {
+            f.action_edit = None;
+            return;
+        };
+        let (mut save, mut cancel) = (false, false);
+        // Not closed by a click outside, so a stray click does not lose the edits.
+        egui::Modal::new("action_edit".into()).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading(if form.index.is_some() { "Edit action" } else { "New action" });
+            ui.add_space(4.0);
+            let a = &mut form.action;
+            egui::Grid::new("action_form").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut a.name).hint_text("e.g. Fix an issue").desired_width(f32::INFINITY));
+                ui.end_row();
+                ui.label("Prompt");
+                egui::ScrollArea::vertical().id_salt("action_prompt").max_height(200.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut a.prompt)
+                            .hint_text("e.g. Fix issue {{issue}} and open a PR.")
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.strong("Fields");
+            if a.fields.is_empty() {
+                ui.weak("None: the prompt is sent as it is.");
+            }
+            let mut remove = None;
+            egui::ScrollArea::vertical().id_salt("action_fields").max_height(240.0).show(ui, |ui| {
+                for (i, field) in a.fields.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut field.label).hint_text("Label").desired_width(150.0));
+                        ui.add(egui::TextEdit::singleline(&mut field.key).hint_text("key").desired_width(110.0)).on_hover_text("Write {{key}} in the prompt where the value goes.");
+                        egui::ComboBox::from_id_salt(("field_kind", i)).selected_text(field.kind.label()).show_ui(ui, |ui| {
+                            for kind in FieldKind::ALL {
+                                ui.selectable_value(&mut field.kind, kind, kind.label());
+                            }
+                        });
+                        if ui.small_button("🗙").on_hover_text("Remove this field").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+            });
+            if let Some(i) = remove {
+                a.fields.remove(i);
+            }
+            if ui.button("+ Field").clicked() {
+                let n = (1..).find(|n| a.fields.iter().all(|f| f.key.trim() != format!("field{n}"))).unwrap();
+                a.fields.push(ActionField { label: format!("Field {n}"), key: format!("field{n}"), kind: FieldKind::Text });
+            }
+            ui.add_space(6.0);
+            if let Some(e) = &form.error {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            match form.action.problem() {
+                Some(e) => form.error = Some(e),
+                None => {
+                    let mut action = form.action.clone();
+                    action.name = action.name.trim().into();
+                    action.fields.iter_mut().for_each(|f| f.key = f.key.trim().into());
+                    match form.index.filter(|&i| i < team.actions.len()) {
+                        Some(i) => team.actions[i] = action,
+                        None => team.actions.push(action),
+                    }
+                    f.action_edit = None;
+                }
+            }
+        } else if cancel || escape() {
+            f.action_edit = None;
+        }
+        return;
+    }
+
+    let Some(run) = &mut f.action_run else { return };
+    let Some(team) = f.store.teams.iter().find(|t| t.id == run.team) else {
+        f.action_run = None;
+        return;
+    };
+    let Some(action) = team.actions.get(run.index) else {
+        f.action_run = None;
+        return;
+    };
+    run.values.resize_with(action.fields.len(), String::new);
+    let lead = (team.name.clone(), team.lead_name());
+    let lead_running = f.running.get(&lead).is_some_and(|a| a.status() != Status::Exited);
+    let (mut execute, mut cancel) = (false, false);
+    let response = egui::Modal::new("action_run".into()).show(ctx, |ui| {
+        ui.set_width(480.0);
+        ui.heading(&action.name);
+        ui.add_space(4.0);
+        if !action.fields.is_empty() {
+            egui::Grid::new("action_values").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                for (field, value) in action.fields.iter().zip(run.values.iter_mut()) {
+                    let label = if field.label.trim().is_empty() { field.key.as_str() } else { field.label.as_str() };
+                    match field.kind {
+                        FieldKind::Checkbox => {
+                            ui.label("");
+                            let mut on = value == "true";
+                            if ui.checkbox(&mut on, label).changed() {
+                                *value = on.to_string();
+                            }
+                        }
+                        FieldKind::Text => {
+                            ui.label(label);
+                            ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+                        }
+                        FieldKind::Multiline => {
+                            ui.label(label);
+                            ui.add(egui::TextEdit::multiline(value).desired_rows(3).desired_width(f32::INFINITY));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+        }
+        egui::CollapsingHeader::new("Message to the lead").default_open(action.fields.is_empty()).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("action_preview").max_height(160.0).show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(action.render(&run.values)).weak()).wrap());
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            execute = ui.add_enabled(lead_running, egui::Button::new("Execute")).clicked();
+            cancel = ui.button("Cancel").clicked();
+            if !lead_running {
+                ui.weak("Start the team in the Chat tab to run actions.");
+            }
+        });
+    });
+    if execute && let Some(agent) = f.running.get_mut(&lead) {
+        agent.send(&action.render(&run.values), &[]);
+        messages.push((scene::YOU.to_string(), lead.1.clone()));
+        f.chat_with = lead.1;
+        f.history.open = false;
+        f.view = View::Chat;
+        f.action_run = None;
+    } else if cancel || response.should_close() {
+        f.action_run = None;
     }
 }
 

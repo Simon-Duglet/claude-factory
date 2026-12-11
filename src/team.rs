@@ -100,6 +100,9 @@ pub struct Team {
     /// Names of the team's secrets; their values are only in the OS keychain (see `secrets`).
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// Prompts with fill-in fields the user runs from the Actions tab; the result goes to the lead's chat.
+    #[serde(default)]
+    pub actions: Vec<Action>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,6 +179,103 @@ impl Schedule {
     }
 }
 
+/// A prompt the user sends to the lead on demand, after filling in its fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Action {
+    pub name: String,
+    /// `{{key}}` is replaced by the value of the field with that key.
+    pub prompt: String,
+    #[serde(default)]
+    pub fields: Vec<ActionField>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActionField {
+    pub label: String,
+    pub key: String,
+    pub kind: FieldKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FieldKind {
+    #[default]
+    Text,
+    Multiline,
+    Checkbox,
+}
+
+impl FieldKind {
+    pub const ALL: [FieldKind; 3] = [FieldKind::Text, FieldKind::Multiline, FieldKind::Checkbox];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FieldKind::Text => "Text",
+            FieldKind::Multiline => "Multiline text",
+            FieldKind::Checkbox => "Checkbox",
+        }
+    }
+
+    /// The value a run dialog starts with; a checkbox's value is "true" or "false".
+    pub fn initial_value(self) -> String {
+        if self == FieldKind::Checkbox { "false".into() } else { String::new() }
+    }
+}
+
+impl Action {
+    /// Why the action cannot be saved, if it cannot.
+    pub fn problem(&self) -> Option<String> {
+        if self.name.trim().is_empty() {
+            return Some("The action needs a name.".into());
+        }
+        if self.prompt.trim().is_empty() {
+            return Some("The action needs a prompt.".into());
+        }
+        for (i, f) in self.fields.iter().enumerate() {
+            let key = f.key.trim();
+            if key.is_empty() {
+                return Some(format!("Field {} needs a key.", i + 1));
+            }
+            if key.contains(['{', '}']) {
+                return Some(format!("The key \"{key}\" cannot contain braces."));
+            }
+            if self.fields[..i].iter().any(|g| g.key.trim() == key) {
+                return Some(format!("Two fields use the key \"{key}\"."));
+            }
+        }
+        None
+    }
+
+    /// The prompt with each `{{key}}` (spaces inside the braces allowed) replaced by its field's value, in the
+    /// fields' order; fields the prompt does not mention are listed after it as "key: value" so nothing is lost.
+    pub fn render(&self, values: &[String]) -> String {
+        let value = |i: usize| values.get(i).map_or("", |v| v.trim());
+        let mut used = vec![false; self.fields.len()];
+        let mut out = String::new();
+        let mut rest = self.prompt.trim();
+        while let Some(start) = rest.find("{{") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("}}") else { break };
+            let key = after[..end].trim();
+            out.push_str(&rest[..start]);
+            match self.fields.iter().position(|f| f.key.trim() == key) {
+                Some(i) => {
+                    out.push_str(value(i));
+                    used[i] = true;
+                }
+                None => out.push_str(&rest[start..start + 2 + end + 2]),
+            }
+            rest = &after[end + 2..];
+        }
+        out.push_str(rest);
+        let extra: Vec<String> = (0..self.fields.len()).filter(|&i| !used[i]).map(|i| format!("{}: {}", self.fields[i].key.trim(), value(i))).collect();
+        if !extra.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&extra.join("\n"));
+        }
+        out
+    }
+}
+
 fn default_permission_mode() -> String {
     "auto".into()
 }
@@ -197,6 +297,7 @@ impl Team {
             routines: Vec::new(),
             roles: Vec::new(),
             secrets: Vec::new(),
+            actions: Vec::new(),
         }
     }
 
@@ -536,6 +637,64 @@ mod tests {
         store.forget_tasks("T");
         assert!(store.task_session("T", "3").is_none());
         assert!(store.task_session("U", "3").is_some());
+    }
+
+    fn field(key: &str, kind: FieldKind) -> ActionField {
+        ActionField { label: key.to_uppercase(), key: key.into(), kind }
+    }
+
+    #[test]
+    fn actions_render_their_fields_into_the_prompt() {
+        let action = Action {
+            name: "Fix".into(),
+            prompt: "Fix issue {{issue}} on {{ branch }}. Tests: {{tests}}. Keep {{unknown}} and {{issue}}.".into(),
+            fields: vec![field("issue", FieldKind::Text), field("branch", FieldKind::Text), field("tests", FieldKind::Checkbox)],
+        };
+        let values = ["#12 ".to_string(), "main".into(), "true".into()];
+        assert_eq!(action.render(&values), "Fix issue #12 on main. Tests: true. Keep {{unknown}} and #12.");
+        // Fields the prompt does not mention are listed after it.
+        let mut extra = action.clone();
+        extra.prompt = "Do it {{issue}}".into();
+        extra.fields.push(field("notes", FieldKind::Multiline));
+        let values = ["1".to_string(), "dev".into(), "false".into(), "line one\nline two".into()];
+        assert_eq!(extra.render(&values), "Do it 1\n\nbranch: dev\ntests: false\nnotes: line one\nline two");
+        // No fields, and an unclosed placeholder, are left as they are.
+        let plain = Action { name: "P".into(), prompt: " Hello {{name ".into(), fields: Vec::new() };
+        assert_eq!(plain.render(&[]), "Hello {{name");
+        assert_eq!(FieldKind::Checkbox.initial_value(), "false");
+    }
+
+    #[test]
+    fn actions_need_a_name_a_prompt_and_unique_keys() {
+        let mut a = Action { name: " ".into(), prompt: "p".into(), fields: vec![field("a", FieldKind::Text)] };
+        assert!(a.problem().is_some());
+        a.name = "A".into();
+        assert_eq!(a.problem(), None);
+        a.fields.push(field(" a ", FieldKind::Checkbox));
+        assert!(a.problem().unwrap().contains("Two fields"));
+        a.fields[1].key = "".into();
+        assert!(a.problem().unwrap().contains("Field 2"));
+        a.fields[1].key = "{b}".into();
+        assert!(a.problem().is_some());
+        a.fields[1].key = "b".into();
+        a.prompt = "  ".into();
+        assert!(a.problem().is_some());
+    }
+
+    #[test]
+    fn actions_round_trip_and_old_stores_load_without_them() {
+        let old = r#"{"teams":[{"name":"Old","enabled":true,"directory":"","rules":"","members":[]}]}"#;
+        let store: Store = serde_json::from_str(old).unwrap();
+        assert!(store.teams[0].actions.is_empty());
+        let mut team = Team::new("T");
+        team.actions.push(Action {
+            name: "Review".into(),
+            prompt: "Review {{pr}}".into(),
+            fields: vec![field("pr", FieldKind::Text), field("deep", FieldKind::Checkbox), field("notes", FieldKind::Multiline)],
+        });
+        let store = Store { teams: vec![team], ..Store::default() };
+        let saved: Store = serde_json::from_str(&serde_json::to_string_pretty(&store).unwrap()).unwrap();
+        assert_eq!(saved.teams[0].actions, store.teams[0].actions);
     }
 
     #[test]
